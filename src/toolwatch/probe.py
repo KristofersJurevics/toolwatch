@@ -65,7 +65,10 @@ def check_targets(targets, *, allow_private=False, timeout=5.0, rate_limit_secon
         _apply_saved_shape(row, target, prior, accept_snapshot)
         if store:
             _save_baseline(store, row, target, prior, accept_snapshot)
+            row.pop("observed_shape", None)
             store.record(observed_at, row)
+        else:
+            row.pop("observed_shape", None)
         rows.append(row)
     return {
         "observed_at": observed_at,

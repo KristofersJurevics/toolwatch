@@ -4,4 +4,7 @@ ts	phase	decision	why	evidence	result
 2026-12-07T09:20:00Z	design	SSRF: pin the validated IP, reject non-global plus CGNAT and ambiguous IP literals, ignore env proxies, allow_private only via explicit flag not config	Config-file allow_private is a shareable footgun; hostname connect allows DNS rebinding	task SSRF requirement	open
 2026-12-07T09:20:00Z	design	Timeout is slow; connection failure or unexpected status is down; shape mismatch is drift; schema subset failure is schema_change	Task tests name those outcomes separately	task body	open
 2026-12-07T09:20:00Z	design	No cryptographic signing	Research mention is not in the task; a signature without a key-distribution story would overclaim	RESEARCH.md rank 2 vs task body	open
-2026-12-07T09:20:00Z	design	Do not consult robots.txt; rate-limit probes instead	Task says robots-irrelevant but rate-limited; this is an operator-configured synthetic probe	task body	open
+2026-12-07T09:20:00Z	design	Do not consult robots.txt; rate-limit probes instead	Task says robots-irrelevant but rate-limited; this is an operator-configured synthetic probe	task body	tests green
+2026-12-07T10:40:00Z	design	Sticky SQLite baseline until --accept-snapshot; configured shape or expected_tools wins	A last-run diff would hide a lasting contract break	tests/test_history.py	tests green
+2026-12-07T10:40:00Z	design	On this Windows host a closed port times out, so connection reset is the down fixture	socket connect to an unbound 127.0.0.1 port returned TimeoutError after 1s	terminal probe	tests green
+2026-12-07T10:40:00Z	design	Read TLS notAfter from the response socket after getresponse moves it off the connection	http.client sets conn.sock to None in getresponse	tests/test_tls.py	tests green

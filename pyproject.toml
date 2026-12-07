@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toolwatch"
+version = "0.1.0"
+description = "One-location freshness and drift probes for HTTP and MCP endpoints. Not an SLA."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Eugene Lim" }]
+keywords = ["mcp", "monitoring", "freshness"]
+classifiers = [
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+]
+
+[project.scripts]
+toolwatch = "toolwatch.__main__:main"
+toolwatch-mcp = "toolwatch.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
