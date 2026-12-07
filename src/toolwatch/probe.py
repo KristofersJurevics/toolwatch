@@ -1,10 +1,12 @@
 """Synthetic HTTP probes. One location, not an SLA."""
 import http.client
+import json
 import socket
 import time
 import urllib.parse
 from datetime import datetime, timezone
 
+from .shape import diff_shape, fingerprint, validate_schema
 from .ssrf import UnsafeURL, pinned_address
 
 MAX_BYTES = 1_000_000
@@ -128,6 +130,25 @@ def _probe_one(target, *, allow_private, timeout, max_bytes, cafile, limiter):
         row["status"] = "slow"
         row["error"] = f"latency {row['latency_ms']} ms over budget {max_latency} ms"
         return row
+    if target.get("shape") or target.get("schema"):
+        parsed, parse_error = _parse_json(fetched["body"])
+        if parse_error:
+            row["status"] = "down"
+            row["error"] = parse_error
+            return row
+        if target.get("schema"):
+            row["schema_errors"] = validate_schema(parsed, target["schema"])
+            if row["schema_errors"]:
+                row["status"] = "schema_change"
+                row["error"] = row["schema_errors"][0]
+                return row
+        if target.get("shape"):
+            row["drift_details"] = diff_shape(target["shape"], fingerprint(parsed))
+            row["drift"] = bool(row["drift_details"])
+            if row["drift"]:
+                row["status"] = "drift"
+                row["error"] = row["drift_details"][0]
+                return row
     row["status"] = "up"
     return row
 
@@ -226,6 +247,13 @@ def _host_header(hostname, port, scheme):
     if ":" in hostname:
         return f"[{hostname}]:{port}"
     return f"{hostname}:{port}"
+
+
+def _parse_json(body):
+    try:
+        return json.loads(body.decode("utf-8")), None
+    except (UnicodeError, json.JSONDecodeError):
+        return None, "response is not JSON"
 
 
 def _content_type_ok(actual, expected):
