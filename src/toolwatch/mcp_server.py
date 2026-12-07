@@ -162,6 +162,8 @@ def _check_now(arguments, settings):
         if not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets):
             raise InvalidParams("targets must be an array of objects")
         for item in targets:
+            if "cafile" in item:
+                raise InvalidParams("cafile can only come from the operator config")
             if item.get("kind") == "mcp-stdio" or "command" in item:
                 raise InvalidParams("mcp-stdio targets and commands can only come from the operator config")
     else:
@@ -228,6 +230,10 @@ def main(argv=None):
         if code in (None, 0):
             return 0
         return code if isinstance(code, int) else 2
+    try:
+        sys.stdin.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
     for line in sys.stdin:
         if not line.strip():
             continue

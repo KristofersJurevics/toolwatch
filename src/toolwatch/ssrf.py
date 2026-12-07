@@ -101,10 +101,22 @@ def _is_special_use_name(host):
     return host in _SPECIAL_EXACT or host.endswith(_SPECIAL_SUFFIXES)
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_V4_COMPAT = ipaddress.ip_network("::/96")
+
+
+def _embedded_ipv4(ip):
+    """IPv4 carried inside an IPv6 address that a gateway may translate."""
+    if ip.version != 6:
+        return None
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip in _NAT64 or ip in _V4_COMPAT:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return None
+
+
 def _reject_ip(ip, *, allow_private):
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        _reject_ip(ip.ipv4_mapped, allow_private=allow_private)
-        return
     if allow_private:
         return
     if not _is_public(ip):
@@ -112,6 +124,9 @@ def _reject_ip(ip, *, allow_private):
 
 
 def _is_public(ip):
+    embedded = _embedded_ipv4(ip)
+    if embedded is not None:
+        return _is_public(embedded)
     if not ip.is_global:
         return False
     if ip.version == 4 and any(ip in net for net in _EXTRA_V4):

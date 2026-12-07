@@ -2,6 +2,7 @@
 import http.client
 import json
 import socket
+import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -55,6 +56,14 @@ def check_targets(targets, *, allow_private=False, timeout=5.0, rate_limit_secon
     rows = []
     for target in targets:
         raw_url = target.get("url") if isinstance(target, dict) else None
+        if isinstance(target, dict) and not isinstance(target.get("id"), str):
+            row = _blank_row(target)
+            row["id"] = None
+            row["status"] = "down"
+            row["error"] = "target id must be a string"
+            row["url"] = redact_url(raw_url) if isinstance(raw_url, str) else None
+            rows.append(row)
+            continue
         prior = store.snapshot(target.get("id")) if store and isinstance(target, dict) else None
         try:
             row = _probe_one(
@@ -210,10 +219,12 @@ def _fetch(url, *, timeout, allow_private, max_bytes, cafile, limiter, method="G
     method_now = method
     body_now = body
     started = time.perf_counter()
+    deadline = time.monotonic() + timeout
     for _ in range(MAX_REDIRECTS + 1):
         limiter.wait()
         result = _request_once(
             current,
+            deadline=deadline,
             method=method_now,
             body=body_now,
             headers=headers,
@@ -240,7 +251,10 @@ def _fetch(url, *, timeout, allow_private, max_bytes, cafile, limiter, method="G
     raise OSError("too many redirects")
 
 
-def _request_once(url, *, method, body, headers, timeout, allow_private, max_bytes, cafile):
+def _request_once(url, *, method, body, headers, timeout, allow_private, max_bytes, cafile, deadline=None):
+    """One request. ``deadline`` (monotonic) bounds the whole exchange, not each recv."""
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     ip, port, hostname = pinned_address(url, allow_private=allow_private)
     parts = urllib.parse.urlsplit(url)
     path = parts.path or "/"
@@ -255,6 +269,7 @@ def _request_once(url, *, method, body, headers, timeout, allow_private, max_byt
     if headers:
         req_headers.update(headers)
     conn = None
+    watchdog = None
     try:
         if parts.scheme == "https":
             import ssl
@@ -262,10 +277,21 @@ def _request_once(url, *, method, body, headers, timeout, allow_private, max_byt
             conn = _PinnedHTTPSConnection(ip, port, timeout=timeout, context=context, server_hostname=hostname)
         else:
             conn = http.client.HTTPConnection(ip, port, timeout=timeout)
-        conn.request(method, path, body=body, headers=req_headers)
-        response = conn.getresponse()
-        tls = _tls_from_socket(_peer_socket(conn, response)) if parts.scheme == "https" else None
-        raw = response.read(max_bytes + 1)
+        conn.timeout = max(_remaining(deadline), 0.001)
+        conn.connect()
+        sock = conn.sock
+        watchdog = threading.Timer(max(_remaining(deadline), 0.001), _shutdown, args=(sock,))
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            conn.request(method, path, body=body, headers=req_headers)
+            response = conn.getresponse()
+            tls = _tls_from_socket(_peer_socket(conn, response)) if parts.scheme == "https" else None
+            raw = _read_bounded(response, sock, max_bytes + 1, deadline)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timeout") from None
+            raise
         header_map = {key.lower(): value for key, value in response.getheaders()}
         return {
             "status": response.status,
@@ -275,8 +301,41 @@ def _request_once(url, *, method, body, headers, timeout, allow_private, max_byt
             "tls": tls,
         }
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         if conn is not None:
             conn.close()
+
+
+def _remaining(deadline):
+    return deadline - time.monotonic()
+
+
+def _shutdown(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except (OSError, AttributeError):
+        pass
+
+
+def _read_bounded(response, sock, limit, deadline):
+    chunks = []
+    total = 0
+    while total < limit:
+        left = _remaining(deadline)
+        if left <= 0:
+            raise TimeoutError("timeout")
+        if sock is not None:
+            try:
+                sock.settimeout(left)
+            except OSError:
+                pass  # closed by http.client; the watchdog still bounds the read
+        chunk = response.read1(min(65536, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):

@@ -134,9 +134,14 @@ def _rpc_payload(headers, body):
     return json.loads(text)
 
 
+MAX_STDIO_LINE = 1_048_576
+MAX_STDIO_TOTAL = 8_388_608
+
+
 def _stdio_tools(command, *, timeout):
     if not isinstance(command, list) or not command or not all(isinstance(part, str) and part for part in command):
         raise ValueError("command must be a list of strings")
+    deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -145,44 +150,71 @@ def _stdio_tools(command, *, timeout):
         shell=False,
     )
     lines = queue.Queue()
-
-    def _read_stdout():
-        try:
-            for line in proc.stdout:
-                lines.put(line)
-        finally:
-            lines.put(None)
-
-    threading.Thread(target=_read_stdout, daemon=True).start()
-    threading.Thread(target=proc.stderr.read, daemon=True).start()
+    threading.Thread(target=_read_stdout, args=(proc.stdout, lines), daemon=True).start()
+    threading.Thread(target=_drain, args=(proc.stderr,), daemon=True).start()
     try:
         _send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
             "clientInfo": {"name": "toolwatch", "version": "0.1.0"},
         }})
-        _read_message(lines, timeout)
+        _read_message(lines, deadline)
         _send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        message = _read_message(lines, timeout)
+        message = _read_message(lines, deadline)
         result = message.get("result") if isinstance(message, dict) else None
         tools = result.get("tools") if isinstance(result, dict) else None
         if not isinstance(tools, list):
             raise OSError("MCP tools/list missing tools")
         return tools
     finally:
+        # Kill first: closing a pipe that a reader thread is blocked on waits for the child.
+        if proc.poll() is None:
+            proc.kill()
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-        if proc.poll() is None:
-            proc.kill()
         try:
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
+
+
+def _read_stdout(stream, lines):
+    """Split child stdout into lines with hard size caps. Puts bytes, an OSError, or None."""
+    buffer = bytearray()
+    total = 0
+    try:
+        while True:
+            chunk = stream.read1(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            buffer.extend(chunk)
+            while True:
+                newline = buffer.find(10)
+                if newline < 0:
+                    break
+                lines.put(bytes(buffer[:newline]))
+                del buffer[:newline + 1]
+            if len(buffer) > MAX_STDIO_LINE or total > MAX_STDIO_TOTAL:
+                lines.put(OSError("MCP stdio output too large"))
+                return
+    except (OSError, ValueError):
+        pass
+    finally:
+        lines.put(None)
+
+
+def _drain(stream):
+    try:
+        while stream.read1(65536):
+            pass
+    except (OSError, ValueError):
+        pass
 
 
 def _send(proc, message):
@@ -190,11 +222,13 @@ def _send(proc, message):
     proc.stdin.flush()
 
 
-def _read_message(lines, timeout):
+def _read_message(lines, deadline):
     try:
-        line = lines.get(timeout=timeout)
+        line = lines.get(timeout=max(deadline - time.monotonic(), 0))
     except queue.Empty as exc:
         raise TimeoutError("MCP stdio timed out") from exc
     if line is None:
         raise OSError("MCP stdio closed")
+    if isinstance(line, OSError):
+        raise line
     return json.loads(line.decode("utf-8"))
