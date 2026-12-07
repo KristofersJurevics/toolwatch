@@ -22,10 +22,18 @@ def collect_tools(target, *, timeout, allow_private, cafile, limiter, max_bytes)
 
 def tool_diff(expected, observed):
     names = []
+    observed_by_name = {}
     for tool in observed or []:
         if isinstance(tool, dict) and isinstance(tool.get("name"), str):
             names.append(tool["name"])
-    expected_names = list(expected or [])
+            observed_by_name[tool["name"]] = tool
+    expected_entries = []
+    for item in expected or []:
+        if isinstance(item, str):
+            expected_entries.append({"name": item})
+        elif isinstance(item, dict) and isinstance(item.get("name"), str):
+            expected_entries.append(item)
+    expected_names = [item["name"] for item in expected_entries]
     added = sorted(set(names) - set(expected_names))
     removed = sorted(set(expected_names) - set(names))
     details = []
@@ -33,7 +41,25 @@ def tool_diff(expected, observed):
         details.append("added tools: " + ", ".join(added))
     if removed:
         details.append("removed tools: " + ", ".join(removed))
+    for item in expected_entries:
+        if "inputSchema" not in item or item["name"] not in observed_by_name:
+            continue
+        actual = observed_by_name[item["name"]].get("inputSchema")
+        if not _schema_equal(item.get("inputSchema"), actual):
+            details.append(f"{item['name']}: inputSchema changed")
     return names, added, removed, details
+
+
+def _schema_equal(left, right):
+    return _canon(left) == _canon(right)
+
+
+def _canon(value):
+    if isinstance(value, dict):
+        return {key: _canon(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_canon(item) for item in value]
+    return value
 
 
 def _http_tools(target, *, timeout, allow_private, cafile, limiter, max_bytes):

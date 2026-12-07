@@ -32,10 +32,15 @@ def assert_safe_url(url, *, allow_private=False):
     """Return ``url`` if a probe may use it. Raises ``UnsafeURL`` otherwise.
 
     ``allow_private`` permits loopback, RFC1918, link-local, and special-use
-    names. It does not permit non-HTTP schemes or URLs with credentials.
-    DNS failure is not an SSRF block: it raises ``socket.gaierror`` so the
-    probe can record the target as down.
+    names. It does not permit non-HTTP schemes, URLs with credentials, or
+    URLs that contain control characters. The error text does not echo the
+    URL. DNS failure is not an SSRF block: it raises ``socket.gaierror`` so
+    the probe can record the target as down.
     """
+    if not isinstance(url, str) or not url:
+        raise UnsafeURL("URL is required")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise UnsafeURL("URL contains control characters")
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https"):
         raise UnsafeURL("only http and https URLs are allowed")

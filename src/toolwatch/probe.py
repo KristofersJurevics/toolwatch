@@ -6,6 +6,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 
+from .redact import redact_url, scrub_obj, scrub_text
 from .shape import diff_shape, fingerprint, validate_schema
 from .ssrf import UnsafeURL, pinned_address
 
@@ -18,8 +19,8 @@ LIMITS = [
     "A passing probe does not prove the service is correct for every caller, region, or input.",
     "Timeouts, rate limits, and this client's DNS view can hide failures seen elsewhere.",
     "Private, loopback, link-local, and metadata addresses are blocked unless allow_private is set.",
-    "JSON Schema checks cover a small subset (type, properties, required, items, additionalProperties), not the full specification.",
-    "MCP drift compares tools/list names and optional inputSchema structure; tools are not executed.",
+    "JSON Schema checks cover a small subset (type, properties, required, items, additionalProperties, enum), not the full specification.",
+    "MCP drift compares tools/list names and inputSchema when a saved baseline or an expected tool object includes one. Tools are not executed.",
     "TLS expiry is the certificate presented to this client, not proof of rotation on every edge.",
     "History is a local SQLite file on this machine.",
 ]
@@ -53,22 +54,34 @@ def check_targets(targets, *, allow_private=False, timeout=5.0, rate_limit_secon
     observed_at = datetime.now(timezone.utc).isoformat()
     rows = []
     for target in targets:
-        prior = store.snapshot(target.get("id")) if store else None
-        row = _probe_one(
-            target,
-            allow_private=allow_private,
-            timeout=timeout,
-            max_bytes=max_bytes,
-            cafile=cafile,
-            limiter=limiter,
-        )
-        _apply_saved_shape(row, target, prior, accept_snapshot)
+        raw_url = target.get("url") if isinstance(target, dict) else None
+        prior = store.snapshot(target.get("id")) if store and isinstance(target, dict) else None
+        try:
+            row = _probe_one(
+                target,
+                allow_private=allow_private,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                cafile=cafile,
+                limiter=limiter,
+            )
+        except Exception as exc:
+            row = _blank_row(target)
+            row["status"] = "blocked" if isinstance(exc, UnsafeURL) else "down"
+            row["error"] = str(exc)
+        _apply_saved_shape(row, target if isinstance(target, dict) else {}, prior, accept_snapshot)
+        _apply_saved_tools(row, target if isinstance(target, dict) else {}, prior, accept_snapshot)
         if store:
-            _save_baseline(store, row, target, prior, accept_snapshot)
-            row.pop("observed_shape", None)
+            _save_baseline(store, row, target if isinstance(target, dict) else {}, prior, accept_snapshot)
+        urls = [raw_url] if isinstance(raw_url, str) else []
+        row["url"] = redact_url(raw_url) if isinstance(raw_url, str) else row.get("url")
+        if row.get("error"):
+            row["error"] = scrub_text(row["error"], urls)
+        row = scrub_obj(row, urls)
+        row.pop("observed_shape", None)
+        row.pop("observed_tools", None)
+        if store:
             store.record(observed_at, row)
-        else:
-            row.pop("observed_shape", None)
         rows.append(row)
     return {
         "observed_at": observed_at,
@@ -98,6 +111,7 @@ def _probe_one(target, *, allow_private, timeout, max_bytes, cafile, limiter):
         "mcp_tools_added": [],
         "mcp_tools_removed": [],
         "observed_shape": None,
+        "observed_tools": None,
         "error": None,
     }
     if row["kind"] in ("mcp-http", "mcp-stdio"):
@@ -157,10 +171,20 @@ def _probe_one(target, *, allow_private, timeout, max_bytes, cafile, limiter):
         row["status"] = "slow"
         row["error"] = f"latency {row['latency_ms']} ms over budget {max_latency} ms"
         return row
-    parsed, parse_error = _parse_json(fetched["body"]) if fetched.get("body") else (None, None)
-    if parsed is not None:
-        row["observed_shape"] = fingerprint(parsed)
-    elif target.get("shape") or target.get("schema"):
+    parsed = None
+    parse_error = None
+    if fetched.get("body"):
+        parsed, parse_error = _parse_json(fetched["body"])
+        if parsed is not None:
+            row["observed_shape"] = fingerprint(parsed)
+        else:
+            row["observed_shape"] = {
+                "type": "non-json",
+                "media_type": _media_type(row.get("content_type")) or "unknown",
+            }
+    else:
+        row["observed_shape"] = {"type": "empty"}
+    if parsed is None and (target.get("shape") or target.get("schema")):
         row["status"] = "down"
         row["error"] = parse_error or "response is not JSON"
         return row
@@ -270,6 +294,33 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._pinned_context.wrap_socket(sock, server_hostname=self._sni)
 
 
+def _blank_row(target):
+    source = target if isinstance(target, dict) else {}
+    raw_url = source.get("url")
+    return {
+        "id": source.get("id"),
+        "kind": source.get("kind", "http"),
+        "url": redact_url(raw_url) if isinstance(raw_url, str) else raw_url,
+        "status": "down",
+        "http_status": None,
+        "latency_ms": None,
+        "content_type": None,
+        "content_type_ok": None,
+        "tls_not_after": None,
+        "tls_days_remaining": None,
+        "tls_verified": None,
+        "drift": False,
+        "drift_details": [],
+        "schema_errors": [],
+        "mcp_tools": [],
+        "mcp_tools_added": [],
+        "mcp_tools_removed": [],
+        "observed_shape": None,
+        "observed_tools": None,
+        "error": None,
+    }
+
+
 def _apply_saved_shape(row, target, prior, accept_snapshot):
     if accept_snapshot or not prior or target.get("shape") or row.get("status") != "up":
         return
@@ -285,14 +336,49 @@ def _apply_saved_shape(row, target, prior, accept_snapshot):
         row["error"] = details[0]
 
 
+def _apply_saved_tools(row, target, prior, accept_snapshot):
+    if accept_snapshot or not prior or target.get("expected_tools") or row.get("status") != "up":
+        return
+    saved = prior.get("tools")
+    observed = row.get("observed_tools")
+    if not saved or observed is None:
+        return
+    from .mcp_client import tool_diff
+
+    names, added, removed, details = tool_diff(saved, observed)
+    row["mcp_tools"] = names
+    row["mcp_tools_added"] = added
+    row["mcp_tools_removed"] = removed
+    if details:
+        row["drift_details"] = details
+        row["drift"] = True
+        row["status"] = "drift"
+        row["error"] = details[0]
+
+
 def _save_baseline(store, row, target, prior, accept_snapshot):
     if target.get("shape") or target.get("expected_tools") or target.get("schema"):
         return
     observed = row.get("observed_shape")
-    if observed is None:
+    tools = _tool_snapshot(row.get("observed_tools"))
+    if observed is None and tools is None:
         return
     if accept_snapshot or prior is None:
-        store.save_snapshot(row.get("id"), observed, None)
+        store.save_snapshot(row.get("id"), observed, tools)
+
+
+def _tool_snapshot(tools):
+    if tools is None:
+        return None
+    saved = []
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            continue
+        item = {"name": tool["name"]}
+        if "inputSchema" in tool:
+            item["inputSchema"] = tool["inputSchema"]
+        saved.append(item)
+    return saved
 
 
 def _probe_mcp(target, row, *, allow_private, timeout, max_bytes, cafile, limiter):
@@ -325,6 +411,7 @@ def _probe_mcp(target, row, *, allow_private, timeout, max_bytes, cafile, limite
     row["mcp_tools"] = names
     row["mcp_tools_added"] = added
     row["mcp_tools_removed"] = removed
+    row["observed_tools"] = found["tools"]
     row["latency_ms"] = round(found["latency_ms"], 1)
     if expected is None:
         row["status"] = "up"

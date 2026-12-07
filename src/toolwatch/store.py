@@ -1,9 +1,52 @@
 """Local SQLite history. Not a replicated monitoring backend."""
 import json
+import os
 import sqlite3
+import stat
+import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .probe import LIMITS
+
+
+def default_db_path():
+    """History file under the user data directory, never the repository.
+
+    Windows does not enforce Unix mode bits. ``Store`` removes inherited ACLs
+    and grants the current user full control. Elsewhere the file is mode 0600.
+    """
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "toolwatch" / "history.sqlite"
+
+
+def restrict_to_owner(path):
+    path = Path(path)
+    if os.name == "nt":
+        _windows_owner_only(path)
+        return
+    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def _windows_owner_only(path):
+    user = os.environ.get("USERNAME")
+    domain = os.environ.get("USERDOMAIN")
+    if not user:
+        raise OSError("cannot determine the current user to lock the history database")
+    principal = f"{domain}\\{user}" if domain else user
+    result = subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:(F)"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "icacls failed").strip()
+        raise OSError(f"could not restrict history database permissions: {detail}")
 
 
 def latest_status(db_path):
@@ -26,6 +69,7 @@ def list_drift(db_path):
 class Store:
     def __init__(self, path):
         self.path = path
+        self._prepare()
         con = self._connect()
         try:
             con.execute(
@@ -52,6 +96,17 @@ class Store:
             con.commit()
         finally:
             con.close()
+        restrict_to_owner(self.path)
+
+    def _prepare(self):
+        path = Path(self.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            restrict_to_owner(path)
+        elif _is_sqlite(path):
+            restrict_to_owner(path)
 
     def _connect(self):
         con = sqlite3.connect(self.path)
@@ -118,6 +173,15 @@ class Store:
             con.commit()
         finally:
             con.close()
+        restrict_to_owner(self.path)
+
+
+def _is_sqlite(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(16).startswith(b"SQLite format 3")
+    except OSError:
+        return False
 
 
 def _latest_rows(db_path):

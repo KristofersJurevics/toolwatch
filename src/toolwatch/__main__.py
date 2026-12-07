@@ -6,8 +6,9 @@ from pathlib import Path
 
 from .config import load_config
 from .probe import check_targets
+from .redact import scrub_text
 from .report import render_markdown
-from .store import latest_status, list_drift
+from .store import default_db_path, latest_status, list_drift
 
 
 def main(argv=None):
@@ -16,7 +17,7 @@ def main(argv=None):
 
     check = sub.add_parser("check", help="Run probes and print a JSON report")
     check.add_argument("--config", required=True, help="JSON config with a targets array")
-    check.add_argument("--db", help="SQLite history path")
+    check.add_argument("--db", help=f"SQLite history path. Omit to skip history. Supported location: {default_db_path()} (not a file in the repository).")
     check.add_argument("--allow-private", action="store_true", help="Permit loopback and private IPs. Not read from the config file.")
     check.add_argument("--json", dest="json_path", help="Also write the JSON report here")
     check.add_argument("--markdown", dest="markdown_path", help="Also write the human report here")
@@ -40,7 +41,7 @@ def main(argv=None):
         print(json.dumps({"drifts": list_drift(args.db)}, indent=2))
         return 0
     except Exception as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        print(json.dumps({"error": scrub_text(str(exc))}), file=sys.stderr)
         return 2
 
 

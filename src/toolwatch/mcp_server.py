@@ -88,11 +88,17 @@ def _check_now(arguments):
     if has_config:
         if not isinstance(arguments["config_path"], str) or not arguments["config_path"]:
             raise InvalidParams("config_path must be a string")
-        targets = load_config(arguments["config_path"])["targets"]
+        try:
+            targets = load_config(arguments["config_path"])["targets"]
+        except InvalidParams:
+            raise
+        except Exception:
+            raise InvalidParams("config must be a JSON object with a targets array of objects") from None
     else:
         targets = arguments["targets"]
         if not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets):
             raise InvalidParams("targets must be an array of objects")
+    _validate_targets(targets)
     allow_private = arguments.get("allow_private", False)
     if not isinstance(allow_private, bool):
         raise InvalidParams("allow_private must be a boolean")
@@ -110,6 +116,34 @@ def _check_now(arguments):
     )
 
 
+def _validate_targets(targets):
+    for target in targets:
+        if not isinstance(target, dict):
+            raise InvalidParams("each target must be an object")
+        if "timeout_seconds" in target and not _is_number(target["timeout_seconds"]):
+            raise InvalidParams("timeout_seconds must be a number")
+        if "expected_status" in target and not _is_int(target["expected_status"]):
+            raise InvalidParams("expected_status must be an integer")
+        if "max_latency_ms" in target and not _is_number(target["max_latency_ms"]):
+            raise InvalidParams("max_latency_ms must be a number")
+        url = target.get("url")
+        if isinstance(url, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            raise InvalidParams("url contains illegal characters")
+        command = target.get("command")
+        if command is not None and not (
+            isinstance(command, list) and command and all(isinstance(part, str) and part for part in command)
+        ):
+            raise InvalidParams("command must be a list of strings")
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _db_path(arguments):
     db_path = arguments.get("db_path")
     if not isinstance(db_path, str) or not db_path:
@@ -121,16 +155,29 @@ def main():
     for line in sys.stdin:
         if not line.strip():
             continue
-        msg = {}
+        msg = None
         try:
-            msg = json.loads(line)
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                print(_rpc_error(None, -32700, "parse error"), flush=True)
+                continue
+            if not isinstance(msg, dict):
+                print(_rpc_error(None, -32600, "invalid request"), flush=True)
+                continue
             result = dispatch(msg)
             if "id" in msg and result is not None:
                 print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
         except Exception as exc:
-            if "id" in msg:
-                code = -32602 if isinstance(exc, InvalidParams) else -32603
-                print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": code, "message": str(exc)}}), flush=True)
+            if isinstance(msg, dict) and "id" in msg:
+                if isinstance(exc, InvalidParams):
+                    print(_rpc_error(msg["id"], -32602, str(exc)), flush=True)
+                else:
+                    print(_rpc_error(msg["id"], -32603, "internal error"), flush=True)
+
+
+def _rpc_error(msg_id, code, message):
+    return json.dumps({"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
 
 
 if __name__ == "__main__":

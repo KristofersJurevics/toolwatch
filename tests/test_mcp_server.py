@@ -87,6 +87,68 @@ class TestMCPServer(unittest.TestCase):
             drifts = _call("tools/call", {"name": "list_drift", "arguments": {"db_path": db}})
             self.assertEqual(drifts["result"]["structuredContent"]["drifts"][0]["id"], "api")
 
+    def test_invalid_config_and_fields_are_invalid_params(self):
+        # Break: load_config ValueError, bad JSON, or a bad cast becoming -32603.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bad_targets = tmp_path / "bad.json"
+            bad_targets.write_text(json.dumps({"targets": [None, "x", 1]}), encoding="utf-8")
+            invalid_json = tmp_path / "invalid.json"
+            invalid_json.write_text("TWSECRET-not-json {", encoding="utf-8")
+            cases = {
+                "s2": {"config_path": str(bad_targets)},
+                "s3": {"config_path": str(invalid_json)},
+                "s4": {"targets": [{"id": "t", "kind": "http", "url": "http://127.0.0.1:9/", "timeout_seconds": "nope"}]},
+                "s5": {"targets": [{"id": "t", "kind": "http", "url": "http://127.0.0.1:9/", "expected_status": {"bad": True}}]},
+                "crlf": {"targets": [{"id": "crlf", "kind": "http", "url": "http://127.0.0.1:9/health?x=1\r\nX-Injected: yes"}], "allow_private": True},
+            }
+            for msg_id, arguments in cases.items():
+                with self.subTest(msg_id=msg_id):
+                    response = _call("tools/call", {"name": "check_now", "arguments": arguments}, msg_id=msg_id)
+                    self.assertEqual(response["jsonrpc"], "2.0")
+                    self.assertEqual(response["id"], msg_id)
+                    self.assertNotIn("result", response)
+                    self.assertEqual(response["error"]["code"], -32602)
+                    self.assertIsInstance(response["error"]["message"], str)
+                    self.assertNotIn("TWSECRET-not-json", json.dumps(response))
+
+    def test_stdio_loop_survives_non_object_and_parse_error(self):
+        # Break: `"id" in msg` raising when the line is not an object, or a
+        # parse error producing no JSON-RPC error and stopping the loop.
+        raw = "1\n{\n" + json.dumps({"jsonrpc": "2.0", "id": "ok", "method": "tools/list"}) + "\n"
+        output = StringIO()
+        try:
+            with patch("sys.stdin", StringIO(raw)), redirect_stdout(output):
+                main()
+        except Exception as exc:
+            self.fail(f"stdio loop died: {type(exc).__name__}: {exc}")
+        responses = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(responses), 3)
+        self.assertIn("error", responses[0])
+        self.assertNotIn("result", responses[0])
+        self.assertIn("error", responses[1])
+        self.assertNotIn("result", responses[1])
+        self.assertEqual(responses[2]["id"], "ok")
+        self.assertIn("result", responses[2])
+
+    def test_illegal_url_does_not_abort_other_targets(self):
+        # Break: http.client.InvalidURL escaping the target loop.
+        from toolwatch import check_targets
+
+        report = check_targets(
+            [
+                {"id": "bad", "kind": "http", "url": f"http://127.0.0.1:{self.server.server_port}/health?x=1\r\nX-Injected: yes"},
+                {"id": "good", "kind": "http", "url": self.base},
+            ],
+            allow_private=True,
+            rate_limit_seconds=0,
+            timeout=2,
+        )
+        self.assertEqual([row["id"] for row in report["targets"]], ["bad", "good"])
+        self.assertEqual(report["targets"][0]["status"], "blocked")
+        self.assertEqual(report["targets"][1]["status"], "up")
+        self.assertNotIn("X-Injected", json.dumps(report))
+
 
 if __name__ == "__main__":
     unittest.main()

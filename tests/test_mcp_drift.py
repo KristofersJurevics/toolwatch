@@ -1,6 +1,7 @@
 """MCP tools/list drift over HTTP JSON-RPC and a local stdio process."""
 import json
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -102,6 +103,40 @@ class TestMCPDrift(unittest.TestCase):
         self.assertEqual(row["mcp_tools"], ["alpha"])
         self.assertEqual(row["mcp_tools_removed"], ["beta"])
         self.assertEqual(row["mcp_tools_added"], [])
+
+    def test_input_schema_change_against_baseline_is_drift(self):
+        # Break: limits claiming inputSchema comparison while only names are stored.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "history.sqlite")
+            kwargs = {"allow_private": True, "rate_limit_seconds": 0, "timeout": 2, "db_path": db}
+            target = {"id": "mcp", "kind": "mcp-http", "url": self.base}
+            Handler.tools = [{"name": "alpha", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+            first = check_targets([target], **kwargs)
+            self.assertEqual(first["targets"][0]["status"], "up")
+            Handler.tools = [{"name": "alpha", "inputSchema": {"type": "object", "properties": {"injected": {"type": "string"}}}}]
+            second = check_targets([target], **kwargs)
+            self.assertEqual(second["targets"][0]["status"], "drift")
+            self.assertTrue(second["targets"][0]["drift_details"])
+
+    def test_expected_input_schema_mismatch_is_drift(self):
+        # Break: an expected tool object being ignored or crashing the name diff.
+        Handler.tools = [{"name": "alpha", "inputSchema": {"type": "object", "properties": {"injected": {"type": "string"}}}}]
+        row = check_targets(
+            [{
+                "id": "mcp",
+                "kind": "mcp-http",
+                "url": self.base,
+                "expected_tools": [{
+                    "name": "alpha",
+                    "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                }],
+            }],
+            allow_private=True,
+            rate_limit_seconds=0,
+            timeout=2,
+        )["targets"][0]
+        self.assertEqual(row["status"], "drift")
+        self.assertTrue(row["drift_details"])
 
 
 if __name__ == "__main__":

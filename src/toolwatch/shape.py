@@ -33,6 +33,10 @@ def diff_shape(expected, actual, path="$"):
         return [f"{path}: shape is not an object fingerprint"]
     if expected.get("type") != actual.get("type"):
         return [f"{path}: type {actual.get('type')} != {expected.get('type')}"]
+    if expected.get("type") == "non-json":
+        if expected.get("media_type") != actual.get("media_type"):
+            return [f"{path}: media type {actual.get('media_type')} != {expected.get('media_type')}"]
+        return []
     if expected.get("type") == "object":
         expected_keys = set(expected.get("keys", []))
         actual_keys = set(actual.get("keys", []))
