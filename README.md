@@ -32,7 +32,7 @@ PYTHONPATH=src python -m toolwatch.mcp_server
 
 ## Config
 
-JSON only. `allow_private` in the file is ignored. Private, loopback, and link-local targets require the CLI flag or the MCP argument.
+JSON only. `allow_private` in the file is ignored. Private, loopback, and link-local targets require the CLI flag `--allow-private`, or the MCP server started with that flag or `TOOLWATCH_ALLOW_PRIVATE=1`. A tool client cannot set it.
 
 ```json
 {
@@ -80,28 +80,43 @@ The file is created owner-only. On Windows, mode bits such as `0600` are not enf
 
 `--allow-private` permits loopback and private addresses for a local fixture or a service on your own network. Without it, those URLs are `blocked` and no connection is opened. Exit code is 0 when every target is `up`, 1 when any target is not, and 2 on a usage or config error.
 
-Default rate limit is 0.25 seconds between outbound connections (`--rate-limit`, or `rate_limit_seconds` on the MCP `check_now` call). It is not read from the config file. This tool does not fetch `robots.txt`. Probing a host you do not operate may still violate that host's terms. Keep the rate limit conservative.
+Default rate limit is 0.25 seconds between outbound connections (`--rate-limit` on the CLI or on `toolwatch-mcp`, or `TOOLWATCH_RATE_LIMIT`). It is not a tool argument and it is not read from the config file. This tool does not fetch `robots.txt`. Probing a host you do not operate may still violate that host's terms. Keep the rate limit conservative.
 
 ## MCP
 
-Launch `toolwatch-mcp`. Tools:
+Launch `toolwatch-mcp`. The operator sets the database, the optional config, and private-address access at startup. Tool clients cannot.
 
-- `check_now`: pass `config_path` or `targets`, optional `db_path`, `allow_private` (default false), and `rate_limit_seconds`.
-- `get_status`: `db_path`.
-- `list_drift`: `db_path`. Latest rows whose status is `drift` or `schema_change`.
+```sh
+toolwatch-mcp --config config.json --db "%LOCALAPPDATA%\toolwatch\history.sqlite" --allow-private
+```
 
-`tools/list` names are compared. `inputSchema` is compared when a saved baseline or an expected tool object includes one. Tools are not called. HTTP MCP is JSON-RPC POST, with a minimal SSE `data:` parser. Stdio is newline-delimited JSON-RPC. This is not a full Streamable HTTP client. Invalid tool arguments return JSON-RPC `-32602` and do not stop the stdio loop. A line that is not JSON returns `-32700`.
+The same values can come from the environment. An explicit flag wins for `--config`, `--db`, and `--rate-limit`. Private access is on if either `--allow-private` or `TOOLWATCH_ALLOW_PRIVATE` is set (`1`, `true`, `yes`, or `on`).
+
+- `TOOLWATCH_CONFIG`
+- `TOOLWATCH_DB`
+- `TOOLWATCH_ALLOW_PRIVATE`
+- `TOOLWATCH_RATE_LIMIT`
+
+Omit `--db` and `TOOLWATCH_DB` to use the user data directory above. That file is created owner-only. Clients cannot point history at another path.
+
+Tools:
+
+- `check_now`: optional `targets`. If omitted, the server uses `--config` / `TOOLWATCH_CONFIG`. Each target `id` is required and must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. `allow_private`, `db_path`, `config_path`, and `rate_limit_seconds` are not tool arguments. Sending them returns JSON-RPC `-32602` and does not probe, read, or create a file.
+- `get_status`: no arguments. Reads the operator database only.
+- `list_drift`: no arguments. Latest rows in the operator database whose status is `drift` or `schema_change`.
+
+`tools/list` names are compared. `inputSchema` is compared when a saved baseline or an expected tool object includes one. Tools are not called. HTTP MCP is JSON-RPC POST, with a minimal SSE `data:` parser. Stdio is newline-delimited JSON-RPC. This is not a full Streamable HTTP client. Invalid tool arguments return JSON-RPC `-32602` and do not stop the stdio loop. A line that is not JSON returns `-32700`. A target missing `id`, or using `target_id` instead, is `-32602`, not an internal database error.
 
 ## Limits and security
 
 - Observations are from one process and one network path, not a multi-region SLA or uptime guarantee.
 - A passing probe does not prove the service is correct for every caller, region, or input.
 - TLS expiry is the certificate presented to this client, not proof of rotation on every edge. Set `cafile` on a target when the server uses a private CA. Certificate verification stays on.
-- Private, loopback, link-local, metadata, and ambiguous IP literals (decimal, hex, octal) are blocked unless `--allow-private` is set. The flag does not allow non-HTTP schemes, URLs with credentials, or URLs with control characters.
+- Private, loopback, link-local, metadata, and ambiguous IP literals (decimal, hex, octal) are blocked unless the operator set `--allow-private` (CLI or `toolwatch-mcp`) or `TOOLWATCH_ALLOW_PRIVATE`. A config file cannot turn it on, and an MCP client cannot either. The flag does not allow non-HTTP schemes, URLs with credentials, or URLs with control characters.
 - Stored and printed URLs have userinfo and sensitive query parameters redacted (`token`, `key`, `api_key`, `secret`, `password`, `auth`, `signature`, and names that contain those words, such as `access_token`). The live request still uses the original URL. Error text is scrubbed the same way.
 - Connections go to the address that passed the check, not a later DNS answer, and environment proxies are not used. A hostile resolver can still offer a different public address at lookup time. Redirects are rechecked, up to five hops.
 - Responses are capped at 1 MB. Default timeout is 5 seconds.
-- History is a local SQLite file on this machine, under the user data directory unless you pass `--db`. It is created with owner-only permissions. On Windows that is an explicit DACL, not a Unix mode bit.
+- History is a local SQLite file on this machine. The CLI writes it only when you pass `--db`. The MCP server always uses the operator database: `--db`, `TOOLWATCH_DB`, or the user data directory. It is created with owner-only permissions. On Windows that is an explicit DACL, not a Unix mode bit. Tool clients cannot choose the path.
 
 ## Tests
 

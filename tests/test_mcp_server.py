@@ -25,13 +25,15 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
-def _call(method, params=None, msg_id=1):
+def _call(method, params=None, msg_id=1, argv=None):
     message = {"jsonrpc": "2.0", "id": msg_id, "method": method}
     if params is not None:
         message["params"] = params
+    if argv is None:
+        argv = []
     output = StringIO()
     with patch("sys.stdin", StringIO(json.dumps(message) + "\n")), redirect_stdout(output):
-        main()
+        main(argv)
     return json.loads(output.getvalue())
 
 
@@ -72,19 +74,19 @@ class TestMCPServer(unittest.TestCase):
                 "url": self.base,
                 "shape": {"type": "object", "keys": ["missing"]},
             }]}), encoding="utf-8")
-            checked = _call("tools/call", {"name": "check_now", "arguments": {
-                "config_path": str(config),
-                "db_path": db,
-                "allow_private": True,
-                "rate_limit_seconds": 0,
-            }})
+            checked = _call("tools/call", {"name": "check_now", "arguments": {}}, argv=[
+                "--config", str(config),
+                "--db", db,
+                "--allow-private",
+                "--rate-limit", "0",
+            ])
             self.assertNotIn("error", checked)
             report = checked["result"]["structuredContent"]
             self.assertEqual(report["targets"][0]["status"], "drift")
             self.assertTrue(any("not a multi-region SLA" in item for item in report["limits"]))
-            status = _call("tools/call", {"name": "get_status", "arguments": {"db_path": db}})
+            status = _call("tools/call", {"name": "get_status", "arguments": {}}, argv=["--db", db])
             self.assertEqual(status["result"]["structuredContent"]["targets"][0]["status"], "drift")
-            drifts = _call("tools/call", {"name": "list_drift", "arguments": {"db_path": db}})
+            drifts = _call("tools/call", {"name": "list_drift", "arguments": {}}, argv=["--db", db])
             self.assertEqual(drifts["result"]["structuredContent"]["drifts"][0]["id"], "api")
 
     def test_invalid_config_and_fields_are_invalid_params(self):
@@ -95,16 +97,16 @@ class TestMCPServer(unittest.TestCase):
             bad_targets.write_text(json.dumps({"targets": [None, "x", 1]}), encoding="utf-8")
             invalid_json = tmp_path / "invalid.json"
             invalid_json.write_text("TWSECRET-not-json {", encoding="utf-8")
-            cases = {
-                "s2": {"config_path": str(bad_targets)},
-                "s3": {"config_path": str(invalid_json)},
-                "s4": {"targets": [{"id": "t", "kind": "http", "url": "http://127.0.0.1:9/", "timeout_seconds": "nope"}]},
-                "s5": {"targets": [{"id": "t", "kind": "http", "url": "http://127.0.0.1:9/", "expected_status": {"bad": True}}]},
-                "crlf": {"targets": [{"id": "crlf", "kind": "http", "url": "http://127.0.0.1:9/health?x=1\r\nX-Injected: yes"}], "allow_private": True},
-            }
-            for msg_id, arguments in cases.items():
+            cases = [
+                ("s2", {}, ["--config", str(bad_targets), "--db", str(tmp_path / "s2.sqlite")]),
+                ("s3", {}, ["--config", str(invalid_json), "--db", str(tmp_path / "s3.sqlite")]),
+                ("s4", {"targets": [{"id": "t", "kind": "http", "url": "http://127.0.0.1:9/", "timeout_seconds": "nope"}]}, ["--db", str(tmp_path / "s4.sqlite")]),
+                ("s5", {"targets": [{"id": "t", "kind": "http", "url": "http://127.0.0.1:9/", "expected_status": {"bad": True}}]}, ["--db", str(tmp_path / "s5.sqlite")]),
+                ("crlf", {"targets": [{"id": "crlf", "kind": "http", "url": "http://127.0.0.1:9/health?x=1\r\nX-Injected: yes"}]}, ["--allow-private", "--db", str(tmp_path / "crlf.sqlite")]),
+            ]
+            for msg_id, arguments, argv in cases:
                 with self.subTest(msg_id=msg_id):
-                    response = _call("tools/call", {"name": "check_now", "arguments": arguments}, msg_id=msg_id)
+                    response = _call("tools/call", {"name": "check_now", "arguments": arguments}, msg_id=msg_id, argv=argv)
                     self.assertEqual(response["jsonrpc"], "2.0")
                     self.assertEqual(response["id"], msg_id)
                     self.assertNotIn("result", response)
@@ -119,7 +121,7 @@ class TestMCPServer(unittest.TestCase):
         output = StringIO()
         try:
             with patch("sys.stdin", StringIO(raw)), redirect_stdout(output):
-                main()
+                main([])
         except Exception as exc:
             self.fail(f"stdio loop died: {type(exc).__name__}: {exc}")
         responses = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
