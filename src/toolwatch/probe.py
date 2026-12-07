@@ -39,19 +39,36 @@ class _RateLimiter:
         self._next = time.monotonic() + self.interval
 
 
-def check_targets(targets, *, allow_private=False, timeout=5.0, rate_limit_seconds=0.25, max_bytes=MAX_BYTES, db_path=None, cafile=None):
+def check_targets(targets, *, allow_private=False, timeout=5.0, rate_limit_seconds=0.25, max_bytes=MAX_BYTES, db_path=None, cafile=None, accept_snapshot=False):
     """Probe each target and return a JSON status report.
 
-    ``db_path`` is accepted now and used once history storage is wired.
     ``allow_private`` is the only switch that permits loopback or private IPs.
+    A config file cannot turn it on. ``db_path`` appends each result to SQLite
+    and supplies the sticky response-shape baseline when a target has no shape.
     """
-    del db_path  # history lands in a later slice; callers may already pass it
+    from .store import Store
+
+    store = Store(db_path) if db_path else None
     limiter = _RateLimiter(rate_limit_seconds)
+    observed_at = datetime.now(timezone.utc).isoformat()
     rows = []
     for target in targets:
-        rows.append(_probe_one(target, allow_private=allow_private, timeout=timeout, max_bytes=max_bytes, cafile=cafile, limiter=limiter))
+        prior = store.snapshot(target.get("id")) if store else None
+        row = _probe_one(
+            target,
+            allow_private=allow_private,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            cafile=cafile,
+            limiter=limiter,
+        )
+        _apply_saved_shape(row, target, prior, accept_snapshot)
+        if store:
+            _save_baseline(store, row, target, prior, accept_snapshot)
+            store.record(observed_at, row)
+        rows.append(row)
     return {
-        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "observed_at": observed_at,
         "observer": "single-location",
         "limits": list(LIMITS),
         "targets": rows,
@@ -74,8 +91,14 @@ def _probe_one(target, *, allow_private, timeout, max_bytes, cafile, limiter):
         "drift": False,
         "drift_details": [],
         "schema_errors": [],
+        "mcp_tools": [],
+        "mcp_tools_added": [],
+        "mcp_tools_removed": [],
+        "observed_shape": None,
         "error": None,
     }
+    if row["kind"] in ("mcp-http", "mcp-stdio"):
+        return _probe_mcp(target, row, allow_private=allow_private, timeout=timeout, max_bytes=max_bytes, cafile=cafile, limiter=limiter)
     if row["kind"] != "http":
         row["error"] = f"unsupported kind {row['kind']}"
         return row
@@ -110,6 +133,7 @@ def _probe_one(target, *, allow_private, timeout, max_bytes, cafile, limiter):
     row["http_status"] = fetched["status"]
     row["latency_ms"] = round(fetched["latency_ms"], 1)
     row["content_type"] = fetched["headers"].get("content-type")
+    _apply_tls(row, fetched.get("tls"))
     expected_type = target.get("expected_content_type")
     row["content_type_ok"] = _content_type_ok(row["content_type"], expected_type)
     if fetched["truncated"]:
@@ -130,25 +154,26 @@ def _probe_one(target, *, allow_private, timeout, max_bytes, cafile, limiter):
         row["status"] = "slow"
         row["error"] = f"latency {row['latency_ms']} ms over budget {max_latency} ms"
         return row
-    if target.get("shape") or target.get("schema"):
-        parsed, parse_error = _parse_json(fetched["body"])
-        if parse_error:
-            row["status"] = "down"
-            row["error"] = parse_error
+    parsed, parse_error = _parse_json(fetched["body"]) if fetched.get("body") else (None, None)
+    if parsed is not None:
+        row["observed_shape"] = fingerprint(parsed)
+    elif target.get("shape") or target.get("schema"):
+        row["status"] = "down"
+        row["error"] = parse_error or "response is not JSON"
+        return row
+    if parsed is not None and target.get("schema"):
+        row["schema_errors"] = validate_schema(parsed, target["schema"])
+        if row["schema_errors"]:
+            row["status"] = "schema_change"
+            row["error"] = row["schema_errors"][0]
             return row
-        if target.get("schema"):
-            row["schema_errors"] = validate_schema(parsed, target["schema"])
-            if row["schema_errors"]:
-                row["status"] = "schema_change"
-                row["error"] = row["schema_errors"][0]
-                return row
-        if target.get("shape"):
-            row["drift_details"] = diff_shape(target["shape"], fingerprint(parsed))
-            row["drift"] = bool(row["drift_details"])
-            if row["drift"]:
-                row["status"] = "drift"
-                row["error"] = row["drift_details"][0]
-                return row
+    if parsed is not None and target.get("shape"):
+        row["drift_details"] = diff_shape(target["shape"], fingerprint(parsed))
+        row["drift"] = bool(row["drift_details"])
+        if row["drift"]:
+            row["status"] = "drift"
+            row["error"] = row["drift_details"][0]
+            return row
     row["status"] = "up"
     return row
 
@@ -212,6 +237,7 @@ def _request_once(url, *, method, body, headers, timeout, allow_private, max_byt
             conn = http.client.HTTPConnection(ip, port, timeout=timeout)
         conn.request(method, path, body=body, headers=req_headers)
         response = conn.getresponse()
+        tls = _tls_from_socket(_peer_socket(conn, response)) if parts.scheme == "https" else None
         raw = response.read(max_bytes + 1)
         header_map = {key.lower(): value for key, value in response.getheaders()}
         return {
@@ -219,6 +245,7 @@ def _request_once(url, *, method, body, headers, timeout, allow_private, max_byt
             "headers": header_map,
             "body": raw,
             "truncated": len(raw) > max_bytes,
+            "tls": tls,
         }
     finally:
         if conn is not None:
@@ -238,6 +265,105 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if self.timeout is not None:
             sock.settimeout(self.timeout)
         self.sock = self._pinned_context.wrap_socket(sock, server_hostname=self._sni)
+
+
+def _apply_saved_shape(row, target, prior, accept_snapshot):
+    if accept_snapshot or not prior or target.get("shape") or row.get("status") != "up":
+        return
+    observed = row.get("observed_shape")
+    saved = prior.get("shape")
+    if not observed or not saved:
+        return
+    details = diff_shape(saved, observed)
+    if details:
+        row["drift_details"] = details
+        row["drift"] = True
+        row["status"] = "drift"
+        row["error"] = details[0]
+
+
+def _save_baseline(store, row, target, prior, accept_snapshot):
+    if target.get("shape") or target.get("expected_tools") or target.get("schema"):
+        return
+    observed = row.get("observed_shape")
+    if observed is None:
+        return
+    if accept_snapshot or prior is None:
+        store.save_snapshot(row.get("id"), observed, None)
+
+
+def _probe_mcp(target, row, *, allow_private, timeout, max_bytes, cafile, limiter):
+    from .mcp_client import collect_tools, tool_diff
+
+    target_timeout = float(target.get("timeout_seconds", timeout))
+    try:
+        found = collect_tools(
+            target,
+            timeout=target_timeout,
+            allow_private=allow_private,
+            cafile=target.get("cafile") or cafile,
+            limiter=limiter,
+            max_bytes=max_bytes,
+        )
+    except UnsafeURL as exc:
+        row["status"] = "blocked"
+        row["error"] = str(exc)
+        return row
+    except (TimeoutError, socket.timeout):
+        row["status"] = "slow"
+        row["error"] = "timeout"
+        return row
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        row["status"] = "down"
+        row["error"] = str(exc)
+        return row
+    expected = target.get("expected_tools")
+    names, added, removed, details = tool_diff(expected, found["tools"])
+    row["mcp_tools"] = names
+    row["mcp_tools_added"] = added
+    row["mcp_tools_removed"] = removed
+    row["latency_ms"] = round(found["latency_ms"], 1)
+    if expected is None:
+        row["status"] = "up"
+        return row
+    if details:
+        row["drift"] = True
+        row["drift_details"] = details
+        row["status"] = "drift"
+        row["error"] = details[0]
+        return row
+    row["status"] = "up"
+    return row
+
+
+def _apply_tls(row, tls):
+    if not tls:
+        return
+    row["tls_verified"] = tls.get("verified")
+    row["tls_not_after"] = tls.get("not_after")
+    row["tls_days_remaining"] = tls.get("days_remaining")
+
+
+def _peer_socket(conn, response):
+    """http.client moves the socket onto the response during getresponse()."""
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        return sock
+    fp = getattr(response, "fp", None)
+    raw = getattr(fp, "raw", None)
+    return getattr(raw, "_sock", None)
+
+
+def _tls_from_socket(sock):
+    if sock is None:
+        return {"verified": False, "not_after": None, "days_remaining": None}
+    cert = sock.getpeercert()
+    if not cert or "notAfter" not in cert:
+        return {"verified": True, "not_after": None, "days_remaining": None}
+    normalized = " ".join(cert["notAfter"].split())
+    parsed = datetime.strptime(normalized, "%b %d %H:%M:%S %Y GMT").replace(tzinfo=timezone.utc)
+    days = (parsed - datetime.now(timezone.utc)).days
+    return {"verified": True, "not_after": parsed.isoformat(), "days_remaining": days}
 
 
 def _host_header(hostname, port, scheme):
