@@ -1,8 +1,23 @@
 # toolwatch
 
-A dependency-free Python CLI and stdio MCP server that probes HTTP endpoints and MCP servers you configure. It records status, latency, content type, TLS expiry, response-shape drift, a small JSON Schema subset, and `tools/list` name drift. History is a local SQLite file.
+Notice when an MCP server or HTTP API you depend on goes down, slows, or changes shape. A dependency-free Python CLI and stdio MCP server that probes endpoints you configure and records status, latency, content type, TLS expiry, response-shape drift, a small JSON Schema subset, and `tools/list` name drift. History is a local SQLite file.
 
 This is a synthetic check from **one process and one network path**. It is not a multi-region SLA, an uptime guarantee, or a proof that the service is correct for every caller.
+
+## 30-second start
+
+Python 3.10+, no third-party dependencies. Not on PyPI yet, so install from a clone:
+
+```sh
+git clone https://github.com/eugenelim9/toolwatch && cd toolwatch
+python -m pip install .
+echo '{"targets":[{"id":"example","kind":"http","url":"https://example.com/","expected_status":200,"expected_content_type":"text/html","max_latency_ms":2000}]}' > config.json
+toolwatch check --config config.json
+```
+
+You get a JSON report with a `status` per target. Exit code is 0 when every target is `up`. Needs network access; the result depends on the live endpoint.
+
+**Honest limits:** one vantage point, JSON-only config, a small JSON Schema subset, MCP tools are listed but never called, and `mcp-stdio` targets run operator-defined commands unsandboxed. Details under [Limits and security](#limits-and-security).
 
 ## Status values
 
