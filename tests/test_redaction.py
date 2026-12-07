@@ -106,6 +106,89 @@ class TestSecretRedaction(unittest.TestCase):
             self.assertNotIn(password, stored)
             self.assertNotIn(query, stored)
 
+    def test_schemeless_url_secrets_absent_from_json_markdown_mcp_and_sqlite(self):
+        # Break: redact_url returning the input when '://' is absent, so a
+        # path, one-slash, scheme-relative, or userinfo URL is stored raw.
+        shapes = (
+            ("path", "/health?token=TWREL-schemeless&ok=1", "TWREL-schemeless", "token=***"),
+            ("oneslash", "http:/127.0.0.1/health?token=TWONE-SLASH", "TWONE-SLASH", "token=***"),
+            ("schemerel", "//operator:TWREL-scheme@127.0.0.1/health", "TWREL-scheme", "***"),
+            ("userinfo", "user:TWREL-userinfo@host/x", "TWREL-userinfo", "***"),
+        )
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            config = tmp_path / "config.json"
+            config.write_text(json.dumps({"targets": [
+                {"id": name, "kind": "http", "url": url}
+                for name, url, _canary, _marker in shapes
+            ]}), encoding="utf-8")
+            db = tmp_path / "history.sqlite"
+            json_path = tmp_path / "report.json"
+            md_path = tmp_path / "report.md"
+            env = {**os.environ, "PYTHONPATH": str(SRC)}
+            cli = subprocess.run(
+                [
+                    sys.executable, "-m", "toolwatch", "check",
+                    "--config", str(config), "--allow-private", "--rate-limit", "0",
+                    "--db", str(db), "--json", str(json_path), "--markdown", str(md_path),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn(cli.returncode, (0, 1), cli.stderr)
+            mcp_db = tmp_path / "mcp.sqlite"
+            mcp_line = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_now",
+                    "arguments": {"targets": [
+                        {"id": name, "kind": "http", "url": url}
+                        for name, url, _canary, _marker in shapes
+                    ]},
+                },
+            })
+            mcp = subprocess.run(
+                [
+                    sys.executable, "-m", "toolwatch.mcp_server",
+                    "--db", str(mcp_db), "--allow-private", "--rate-limit", "0",
+                ],
+                cwd=ROOT,
+                env=env,
+                input=mcp_line + "\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(mcp.returncode, 0, mcp.stderr)
+            report = json.loads(json_path.read_text(encoding="utf-8"))
+            for name, _url, canary, marker in shapes:
+                with self.subTest(shape=name, sink="json"):
+                    self.assertNotIn(canary, json_path.read_text(encoding="utf-8"))
+                with self.subTest(shape=name, sink="markdown"):
+                    self.assertNotIn(canary, md_path.read_text(encoding="utf-8"))
+                with self.subTest(shape=name, sink="mcp"):
+                    self.assertNotIn(canary, mcp.stdout)
+                    self.assertNotIn(canary, mcp.stderr)
+                with self.subTest(shape=name, sink="sqlite"):
+                    sqlite_blob = b"".join(path.read_bytes() for path in tmp_path.glob("*.sqlite*"))
+                    self.assertNotIn(canary.encode(), sqlite_blob)
+                with self.subTest(shape=name, sink="cli-stdout"):
+                    self.assertNotIn(canary, cli.stdout)
+                    self.assertNotIn(canary, cli.stderr)
+                row = next(item for item in report["targets"] if item["id"] == name)
+                self.assertIn(marker, row["url"])
+                self.assertNotIn(canary, row["url"])
+            self.assertIn("ok=1", next(item for item in report["targets"] if item["id"] == "path")["url"])
+            self.assertIn("127.0.0.1", next(item for item in report["targets"] if item["id"] == "oneslash")["url"])
+            self.assertIn("127.0.0.1", next(item for item in report["targets"] if item["id"] == "schemerel")["url"])
+            self.assertIn("host/x", next(item for item in report["targets"] if item["id"] == "userinfo")["url"])
+
 
 if __name__ == "__main__":
     unittest.main()
