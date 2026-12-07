@@ -135,3 +135,36 @@ class TestInputHygiene(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStdioProcessTree(unittest.TestCase):
+    """Round 4: the timeout must cover grandchildren, and none may survive the deadline."""
+
+    def _run(self, grandchild_inherits_stdout):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "marker.txt")
+            grand = f"import time; time.sleep(4); open({marker!r}, 'w').write('escaped')"
+            kwargs = "" if grandchild_inherits_stdout else ", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL"
+            code = (
+                "import subprocess, sys, time\n"
+                f"subprocess.Popen([sys.executable, '-c', {grand!r}]{kwargs})\n"
+                "time.sleep(60)\n"
+            )
+            row, elapsed = _stdio(code, timeout=1)
+            time.sleep(6)  # well past the grandchild's 4s write
+            return row, elapsed, os.path.exists(marker)
+
+    def test_grandchild_holding_pipes_cannot_outlive_deadline(self):
+        # Break: killing only the direct child leaves the pipe open and the grandchild running.
+        row, elapsed, escaped = self._run(True)
+        self.assertEqual(row["status"], "slow")
+        self.assertLess(elapsed, 4)
+        self.assertFalse(escaped, "grandchild survived the timeout and wrote the marker")
+
+    def test_detached_grandchild_is_killed_too(self):
+        row, elapsed, escaped = self._run(False)
+        self.assertEqual(row["status"], "slow")
+        self.assertLess(elapsed, 4)
+        self.assertFalse(escaped, "grandchild survived the timeout and wrote the marker")

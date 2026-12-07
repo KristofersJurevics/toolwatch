@@ -1,6 +1,8 @@
 """MCP tools/list client for HTTP JSON-RPC and local stdio. Tools are not executed."""
 import json
 import queue
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -148,7 +150,9 @@ def _stdio_tools(command, *, timeout):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         shell=False,
+        **_tree_popen_kwargs(),
     )
+    job = _attach_job(proc)
     lines = queue.Queue()
     threading.Thread(target=_read_stdout, args=(proc.stdout, lines), daemon=True).start()
     threading.Thread(target=_drain, args=(proc.stderr,), daemon=True).start()
@@ -169,8 +173,7 @@ def _stdio_tools(command, *, timeout):
         return tools
     finally:
         # Kill first: closing a pipe that a reader thread is blocked on waits for the child.
-        if proc.poll() is None:
-            proc.kill()
+        _kill_tree(proc, job)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -181,6 +184,77 @@ def _stdio_tools(command, *, timeout):
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
+
+
+def _tree_popen_kwargs():
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _attach_job(proc):
+    """Windows: put the child in a kill-on-close Job Object so descendants die with it."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ("a", "b", "c", "d", "e", "f")]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", _Basic), ("IoInfo", _IoCounters),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        handle = k32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = _Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(handle)
+            return None
+        if not k32.AssignProcessToJobObject(handle, wintypes.HANDLE(int(proc._handle))):
+            k32.CloseHandle(handle)
+            return None
+        return (k32, handle)
+    except Exception:
+        return None
+
+
+def _kill_tree(proc, job):
+    """Kill the child and every descendant. Runs before any pipe is closed or waited on."""
+    if os.name == "nt":
+        # taskkill walks the live tree first (before the parent's death orphans it); the job is the backstop.
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if job is not None:
+            k32, handle = job
+            k32.TerminateJobObject(handle, 1)
+            k32.CloseHandle(handle)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+    if proc.poll() is None:
+        proc.kill()
 
 
 def _read_stdout(stream, lines):
