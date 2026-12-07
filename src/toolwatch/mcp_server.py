@@ -161,6 +161,9 @@ def _check_now(arguments, settings):
         targets = arguments["targets"]
         if not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets):
             raise InvalidParams("targets must be an array of objects")
+        for item in targets:
+            if item.get("kind") == "mcp-stdio" or "command" in item:
+                raise InvalidParams("mcp-stdio targets and commands can only come from the operator config")
     else:
         targets = _operator_targets(settings)
     _validate_targets(targets)
