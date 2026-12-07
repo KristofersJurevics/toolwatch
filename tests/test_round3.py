@@ -168,3 +168,42 @@ class TestStdioProcessTree(unittest.TestCase):
         self.assertEqual(row["status"], "slow")
         self.assertLess(elapsed, 4)
         self.assertFalse(escaped, "grandchild survived the timeout and wrote the marker")
+
+
+class TestStdioJobAssignmentRace(unittest.TestCase):
+    """Round 5: a child that spawns a grandchild and exits at once must not leave it outside the job."""
+
+    def test_fast_exit_after_spawn_leaves_no_orphan(self):
+        import os
+        import tempfile
+        loops = 20
+        with tempfile.TemporaryDirectory() as tmp:
+            markers = []
+            for i in range(loops):
+                marker = os.path.join(tmp, f"m{i}.txt")
+                markers.append(marker)
+                grand = f"import time; time.sleep(2.5); open({marker!r}, 'w').write('escaped')"
+                code = (
+                    "import subprocess, sys\n"
+                    f"subprocess.Popen([sys.executable, '-c', {grand!r}], "
+                    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                )
+                row, _ = _stdio(code, timeout=3)
+                self.assertNotEqual(row["status"], "up")
+            time.sleep(4)  # past every grandchild's write time
+            escaped = [m for m in markers if os.path.exists(m)]
+            self.assertEqual(escaped, [], f"{len(escaped)}/{loops} grandchildren outlived the check")
+
+    def test_healthy_server_still_works(self):
+        server = (
+            "import sys, json\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if m.get('id') == 1:\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}), flush=True)\n"
+            "    elif m.get('id') == 2:\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'tools':[{'name':'a'}]}}), flush=True)\n"
+            "        break\n"
+        )
+        row, _ = _stdio(server, timeout=5)
+        self.assertEqual(row["status"], "up", row)

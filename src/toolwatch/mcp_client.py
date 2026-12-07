@@ -152,7 +152,11 @@ def _stdio_tools(command, *, timeout):
         shell=False,
         **_tree_popen_kwargs(),
     )
-    job = _attach_job(proc)
+    try:
+        job = _attach_job(proc)
+    except BaseException:
+        proc.kill()
+        raise
     lines = queue.Queue()
     threading.Thread(target=_read_stdout, args=(proc.stdout, lines), daemon=True).start()
     threading.Thread(target=_drain, args=(proc.stderr,), daemon=True).start()
@@ -188,14 +192,33 @@ def _stdio_tools(command, *, timeout):
 
 def _tree_popen_kwargs():
     if os.name == "nt":
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        # Suspended so the job assignment happens before the child can run or spawn anything.
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000004}  # CREATE_SUSPENDED
     return {"start_new_session": True}
 
 
 def _attach_job(proc):
-    """Windows: put the child in a kill-on-close Job Object so descendants die with it."""
+    """Windows: put the (suspended) child in a kill-on-close Job Object, then resume it."""
     if os.name != "nt":
         return None
+    try:
+        return _assign_job(proc)
+    finally:
+        _resume(proc)
+
+
+def _resume(proc):
+    import ctypes
+    from ctypes import wintypes
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    status = ntdll.NtResumeProcess(wintypes.HANDLE(int(proc._handle)))
+    if status != 0:
+        proc.kill()
+        raise OSError(f"could not resume child (NTSTATUS {status:#x})")
+
+
+def _assign_job(proc):
     try:
         import ctypes
         from ctypes import wintypes
