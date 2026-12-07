@@ -1,0 +1,7 @@
+ts	phase	decision	why	evidence	result
+2026-12-07T09:20:00Z	design	Own git repo at ventures/a2a/toolwatch on branch jarvis/toolwatch-mvp; do not commit the parent a2a repo and do not publish	Task requires an own repo and local-only completion; parent a2a does not track citecheck either	task body; parent git status shows citecheck untracked	open
+2026-12-07T09:20:00Z	design	JSON config, stdlib only, no YAML and no jsonschema package	Task says stdlib plus minimal deps; citecheck has zero runtime deps	citecheck/pyproject.toml	open
+2026-12-07T09:20:00Z	design	SSRF: pin the validated IP, reject non-global plus CGNAT and ambiguous IP literals, ignore env proxies, allow_private only via explicit flag not config	Config-file allow_private is a shareable footgun; hostname connect allows DNS rebinding	task SSRF requirement	open
+2026-12-07T09:20:00Z	design	Timeout is slow; connection failure or unexpected status is down; shape mismatch is drift; schema subset failure is schema_change	Task tests name those outcomes separately	task body	open
+2026-12-07T09:20:00Z	design	No cryptographic signing	Research mention is not in the task; a signature without a key-distribution story would overclaim	RESEARCH.md rank 2 vs task body	open
+2026-12-07T09:20:00Z	design	Do not consult robots.txt; rate-limit probes instead	Task says robots-irrelevant but rate-limited; this is an operator-configured synthetic probe	task body	open
