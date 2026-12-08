@@ -97,6 +97,38 @@ The file is created owner-only. On Windows, mode bits such as `0600` are not enf
 
 Default rate limit is 0.25 seconds between outbound connections (`--rate-limit` on the CLI or on `toolwatch-mcp`, or `TOOLWATCH_RATE_LIMIT`). It is not a tool argument and it is not read from the config file. This tool does not fetch `robots.txt`. Probing a host you do not operate may still violate that host's terms. Keep the rate limit conservative.
 
+### Sticky-baseline walkthrough
+
+Use an HTTP target with no configured `shape`, pointing to an endpoint you control. For example, with an initial response of `{"ok": true}`:
+
+```json
+{"targets": [{"id": "api", "kind": "http", "url": "https://your-service.example/health"}]}
+```
+
+Save that as `config.json`. Keep the same target ID and database throughout the sequence; without `--db`, checks do not retain a baseline. Use a disposable history file for this example:
+
+```sh
+demo_dir="$(mktemp -d)"
+demo_db="$demo_dir/history.sqlite"
+
+toolwatch check --config config.json --db "$demo_db"
+# up, exit 0: saves the first observed shape
+
+# Change the endpoint's response to {"ok": true, "version": 2}.
+toolwatch check --config config.json --db "$demo_db"
+# drift, exit 1: the additional key differs from the saved shape
+toolwatch check --config config.json --db "$demo_db"
+# still drift, exit 1: a check does not silently accept the new shape
+
+# After reviewing and approving the shape change:
+toolwatch check --config config.json --db "$demo_db" --accept-snapshot
+# up, exit 0: replaces the saved baseline
+toolwatch check --config config.json --db "$demo_db"
+# up, exit 0: the new shape now matches
+```
+
+For a loopback or private endpoint, add `--allow-private` to each `check` command explicitly. Changing only a JSON value, without changing its type or keys, does not cause shape drift. `--accept-snapshot` does not replace an explicit `shape` configured for the target.
+
 ## MCP
 
 Launch `toolwatch-mcp`. The operator sets the database, the optional config, and private-address access at startup. Tool clients cannot.

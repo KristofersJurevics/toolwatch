@@ -1,5 +1,6 @@
 """CLI writes JSON and markdown and does not honor allow_private from a config file."""
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,10 @@ SRC = ROOT / "src"
 
 
 class Handler(BaseHTTPRequestHandler):
+    body = b'{"ok":true}'
+
     def do_GET(self):
-        body = b'{"ok":true}'
+        body = type(self).body
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -63,6 +66,46 @@ class TestCLI(unittest.TestCase):
             report = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(report["targets"][0]["status"], "up")
             self.assertIn("not a multi-region SLA", md_path.read_text(encoding="utf-8"))
+
+    def test_sticky_baseline_check_drift_accept_and_clean_across_cli_runs(self):
+        # Break: advancing the baseline automatically, or dropping the CLI accept flag.
+        original = Handler.body
+        self.addCleanup(setattr, Handler, "body", original)
+        Handler.body = b'{"ok":true}'
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.json"
+            config.write_text(json.dumps({"targets": [{
+                "id": "api", "kind": "http", "url": self.base,
+            }]}), encoding="utf-8")
+            db = Path(tmp) / "history.sqlite"
+            args = ["check", "--config", str(config), "--allow-private", "--rate-limit", "0",
+                    "--timeout", "2", "--db", str(db)]
+
+            def check(expected_code, expected_status, *extra):
+                proc = self._run([*args, *extra])
+                self.assertEqual(proc.returncode, expected_code, proc.stdout + proc.stderr)
+                target = json.loads(proc.stdout)["targets"][0]
+                self.assertEqual(target["status"], expected_status)
+                self.assertEqual(target["drift"], expected_status == "drift")
+
+            check(0, "up")
+            Handler.body = b'{"ok":true,"version":2}'
+            check(1, "drift")
+            check(1, "drift")
+            check(0, "up", "--accept-snapshot")
+            check(0, "up")
+
+            status = self._run(["status", "--db", str(db)])
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(json.loads(status.stdout)["targets"][0]["status"], "up")
+            drift = self._run(["drift", "--db", str(db)])
+            self.assertEqual(drift.returncode, 0, drift.stderr)
+            self.assertEqual(json.loads(drift.stdout)["drifts"], [])
+            con = sqlite3.connect(db)
+            try:
+                self.assertEqual(con.execute("SELECT count(*) FROM checks").fetchone()[0], 5)
+            finally:
+                con.close()
 
     def test_config_allow_private_is_ignored(self):
         # Break: a shared config file turning off the SSRF guard.
